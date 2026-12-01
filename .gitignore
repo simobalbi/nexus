@@ -1,0 +1,29 @@
+# ambiente e file di sistema
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# PRIVATI: non devono mai finire su GitHub
+config/settings.py
+data/
+.streamlit/secrets.toml
+*.env
+.env
+
+# cache e dati scaricati (si ricreano da soli)
+cache/
+dataengine/cache/
+ricerca/**/cache/
+ricerca/**/*_cache/
+ricerca/**/*.pkl
+
+# archivio locale e pacchetti di installazione
+_archivio/
+*.zip
+*.log
+
+# righe che c'erano già
+data/portafoglio_operazioni.csv
+data/nexus_flow_diario.json
+data/*.log

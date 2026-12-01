@@ -1,0 +1,180 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════
+//  NX PULSE — momentum intraday sulle bande di rumore (Nasdaq 100 CFD, sessione USA)
+//  Basato su: Zarattini, Aziz & Barbon (2024), "Beat the Market: An Effective Intraday Momentum Strategy".
+//
+//  BANDE        Ogni giorno, dall'apertura USA (15:30 italiane = 9:30 New York), per ogni orario si calcola quanto si è
+//               mosso in media il prezzo DALL'APERTURA negli ultimi 14 giorni (il "rumore" normale di quell'ora).
+//               Banda alta = max(apertura, chiusura di ieri) × (1 + rumore) · banda bassa = min(...) × (1 − rumore).
+//               Dentro le bande = movimento normale, niente da fare. Fuori = sta succedendo qualcosa.
+//  CONTROLLI    Solo alla chiusura delle candele delle :00 e :30 (dalle 16:00 alle 21:30 italiane).
+//  ENTRATA      Chiusura sopra la banda alta → LONG · sotto la banda bassa → SHORT.
+//  USCITA       A un controllo il long esce se il prezzo è sotto max(banda alta, VWAP); lo short se è sopra
+//               min(banda bassa, VWAP). Comunque fuori alla chiusura (22:00 italiane).
+//  STOP         Di emergenza, sempre inserito: una larghezza di banda dall'entrata (rumore × apertura).
+//  GRAFICO      Timeframe da 1 a 30 minuti (consigliato 5). Funziona anche su H1 (controlli ogni ora).
+// ═══════════════════════════════════════════════════════════════════════════
+indicator("NX Pulse", shorttitle = "NX Pulse", overlay = true, max_labels_count = 500, max_lines_count = 500)
+
+grpR = "Regole"
+lookN   = input.int(14, "Giorni per il rumore medio", minval = 5, maxval = 60, group = grpR, tooltip = "Lo studio usa 14 giorni.")
+mult    = input.float(1.0, "Larghezza bande (× rumore)", minval = 0.5, maxval = 3.0, step = 0.1, group = grpR, tooltip = "1 = come lo studio. Più larghe = meno segnali, più selettivi.")
+lastIn  = input.int(360, "Ultima entrata: minuti dopo l'apertura", minval = 30, maxval = 390, step = 30, group = grpR, tooltip = "360 = alle 21:30 italiane (15:30 New York), come lo studio.")
+emStop  = input.float(1.0, "Stop di emergenza (larghezze di banda)", minval = 0.25, maxval = 3.0, step = 0.25, group = grpR)
+grpS = "Dimensione della posizione"
+equity  = input.float(1000.0, "Capitale del conto", minval = 1, group = grpS)
+riskPct = input.float(1.0, "Rischio per operazione (%)", minval = 0.1, maxval = 5.0, step = 0.1, group = grpS, tooltip = "Quanto perdi se scatta lo stop di emergenza. Con un conto piccolo: 0,5-1%.")
+ptVal   = input.float(1.0, "Valore di 1 punto con 1 lotto (valuta del conto)", minval = 0.0001, group = grpS, tooltip = "Controlla sulla specifica del contratto NAS100 di Pepperstone quanto vale 1 punto di movimento per 1 lotto.")
+minLot  = input.float(0.1, "Lotto minimo / passo", minval = 0.01, group = grpS)
+grpV = "Grafica"
+showB   = input.bool(true, "Bande di rumore", group = grpV)
+showV   = input.bool(true, "VWAP della sessione", group = grpV)
+showT   = input.bool(true, "Livello di uscita e stop quando sei in posizione", group = grpV)
+showTab = input.bool(true, "Tabella", group = grpV)
+cBand   = input.color(#9598A1, "Bande", group = grpV)
+cVwap   = input.color(#FFD54F, "VWAP", group = grpV)
+cLong   = input.color(#26A69A, "Long", group = grpV)
+cShort  = input.color(#F23645, "Short", group = grpV)
+
+TZ = "America/New_York"
+float tfMin = timeframe.in_seconds() / 60.0
+bool  okTf  = timeframe.isintraday and tfMin <= 60
+bool  inS   = not na(time(timeframe.period, "0930-1600", TZ))
+bool  newD  = inS and not inS[1]
+int   mOpen = (hour(time, TZ) * 60 + minute(time, TZ)) - 570
+int   mEnd  = (hour(time_close, TZ) * 60 + minute(time_close, TZ)) - 570
+int   nSl   = int(math.ceil(390.0 / math.max(tfMin, 1)))
+int   slot  = int(math.floor(mOpen / math.max(tfMin, 1)))
+
+// ── storico del rumore: una riga per giorno, una colonna per orario ──
+var matrix<float> hist = matrix.new<float>(0, nSl, na)
+var array<float>  today = array.new<float>(nSl, na)
+var float dOpen = na
+var float pClose = na
+var float lastSessClose = na
+if newD
+    if not na(dOpen) and array.size(today) == nSl
+        matrix.add_row(hist, matrix.rows(hist), array.copy(today))
+        if matrix.rows(hist) > lookN
+            matrix.remove_row(hist, 0)
+    array.fill(today, na)
+    pClose := lastSessClose
+    dOpen := open
+if inS
+    lastSessClose := close
+
+// rumore medio a quest'ora (media degli ultimi giorni, stesso orario)
+float sig = na
+if inS and slot >= 0 and slot < nSl and matrix.rows(hist) >= math.min(lookN, 5)
+    float s = 0.0
+    int   c = 0
+    for r = 0 to matrix.rows(hist) - 1
+        float x = matrix.get(hist, r, slot)
+        if not na(x)
+            s += x
+            c += 1
+    sig := c > 0 ? s / c : na
+if inS and slot >= 0 and slot < nSl and not na(dOpen)
+    array.set(today, slot, math.abs(close / dOpen - 1))
+
+float ref1 = na(pClose) ? dOpen : math.max(dOpen, pClose)
+float ref2 = na(pClose) ? dOpen : math.min(dOpen, pClose)
+float ub = inS and not na(sig) ? ref1 * (1 + mult * sig) : na
+float lb = inS and not na(sig) ? ref2 * (1 - mult * sig) : na
+float vw = ta.vwap(hlc3, newD)
+float vwS = inS ? vw : na
+float bandW = inS and not na(sig) ? mult * sig * dOpen : na
+
+// ── stato della posizione (segnali sulla chiusura della candela) ──
+var int   pos = 0
+var float ePx = na
+var float sl = na
+bool isChk = okTf and inS and mEnd % 30 == 0 and mEnd >= 30
+bool goL = false
+bool goS = false
+bool exL = false
+bool exS = false
+bool stopL = false
+bool stopS = false
+if okTf and inS and barstate.isconfirmed
+    // stop di emergenza dentro la candela
+    if pos == 1 and low <= sl
+        stopL := true
+        pos := 0
+    if pos == -1 and high >= sl
+        stopS := true
+        pos := 0
+    if isChk
+        if pos == 1 and close < math.max(nz(ub, close), nz(vw, close))
+            exL := true
+            pos := 0
+        if pos == -1 and close > math.min(nz(lb, close), nz(vw, close))
+            exS := true
+            pos := 0
+        if pos == 0 and mEnd <= lastIn and not na(ub) and not na(bandW)
+            if close > ub
+                goL := true
+                pos := 1
+                ePx := close
+                sl := close - emStop * bandW
+            else if close < lb
+                goS := true
+                pos := -1
+                ePx := close
+                sl := close + emStop * bandW
+    if mEnd >= 390 and pos != 0
+        if pos == 1
+            exL := true
+        else
+            exS := true
+        pos := 0
+if not inS and pos != 0
+    pos := 0
+
+float trailL = pos == 1 ? math.max(nz(ub), nz(vw)) : na
+float trailS = pos == -1 ? math.min(nz(lb, 1e12), nz(vw, 1e12)) : na
+
+// ── grafica ──
+pU = plot(showB ? ub : na, "Banda alta", color.new(cBand, 30), 1, plot.style_linebr)
+pL = plot(showB ? lb : na, "Banda bassa", color.new(cBand, 30), 1, plot.style_linebr)
+fill(pU, pL, color.new(cBand, 94), "Zona di rumore")
+plot(showV ? vwS : na, "VWAP", color.new(cVwap, 25), 1, plot.style_linebr)
+plot(showT and pos == 1 ? trailL : na, "Uscita long (controllo :00/:30)", color.new(cLong, 0), 2, plot.style_linebr)
+plot(showT and pos == -1 ? trailS : na, "Uscita short (controllo :00/:30)", color.new(cShort, 0), 2, plot.style_linebr)
+plot(showT and pos != 0 ? sl : na, "Stop di emergenza", color.new(#787B86, 0), 1, plot.style_linebr)
+plotshape(goL, "LONG", shape.triangleup, location.belowbar, color.new(cLong, 0), size = size.small, text = "LONG", textcolor = color.new(cLong, 0))
+plotshape(goS, "SHORT", shape.triangledown, location.abovebar, color.new(cShort, 0), size = size.small, text = "SHORT", textcolor = color.new(cShort, 0))
+plotshape(exL or exS, "Uscita", shape.xcross, location.abovebar, color.new(#D1D4DC, 0), size = size.tiny)
+plotshape(stopL or stopS, "Stop", shape.xcross, location.belowbar, color.new(#787B86, 0), size = size.tiny, text = "stop", textcolor = color.new(#787B86, 0))
+bgcolor(isChk ? color.new(#363A45, 85) : na, title = "Candele di controllo (:00 / :30)")
+
+alertcondition(goL, "NX Pulse LONG", "NX Pulse: LONG sul Nasdaq — chiusura sopra la banda alta")
+alertcondition(goS, "NX Pulse SHORT", "NX Pulse: SHORT sul Nasdaq — chiusura sotto la banda bassa")
+alertcondition(exL or exS, "NX Pulse USCITA", "NX Pulse: chiudi la posizione (rientro nelle bande / VWAP o fine giornata)")
+
+// ── tabella ──
+var table T = table.new(position.top_right, 2, 8, bgcolor = color.new(#131722, 8), frame_color = color.new(#363A45, 0), frame_width = 1, border_color = color.new(#2A2E39, 0), border_width = 1)
+f_c(int c, int r, string tx, color tc) =>
+    table.cell(T, c, r, tx, text_color = tc, text_halign = c == 0 ? text.align_left : text.align_right, text_size = size.small, text_font_family = font.family_monospace)
+if barstate.islast and showTab
+    color cH = color.new(#787B86, 0)
+    color cT = color.new(#D1D4DC, 0)
+    f_c(0, 0, "NX PULSE", color.new(#FF9800, 0))
+    f_c(1, 0, not okTf ? "usa un grafico da 1-60 minuti" : inS ? "sessione USA aperta" : "fuori sessione", cH)
+    string st = pos == 1 ? "LONG" : pos == -1 ? "SHORT" : "nessuna posizione"
+    f_c(0, 1, "Stato", cH)
+    f_c(1, 1, st, pos == 1 ? cLong : pos == -1 ? cShort : cT)
+    f_c(0, 2, "Bande", cH)
+    f_c(1, 2, na(ub) ? "—" : str.tostring(lb, format.mintick) + " / " + str.tostring(ub, format.mintick), cT)
+    f_c(0, 3, "Rumore ora", cH)
+    f_c(1, 3, na(bandW) ? "—" : str.tostring(bandW, "0.0") + " punti", cT)
+    float stopD = pos != 0 ? math.abs(ePx - sl) : emStop * nz(bandW)
+    float lots = stopD > 0 ? math.floor(equity * riskPct / 100 / (stopD * ptVal) / minLot) * minLot : na
+    f_c(0, 4, pos != 0 ? "Stop / distanza" : "Stop se entri ora", cH)
+    f_c(1, 4, stopD > 0 ? (pos != 0 ? str.tostring(sl, format.mintick) + " · " : "") + str.tostring(stopD, "0.0") + " punti" : "—", cT)
+    f_c(0, 5, "Lotti per " + str.tostring(riskPct, "0.0#") + "% di rischio", cH)
+    f_c(1, 5, na(lots) ? "—" : lots < minLot ? "stop troppo largo per il conto" : str.tostring(lots, "0.00"), cT)
+    f_c(0, 6, "Uscita al controllo", cH)
+    f_c(1, 6, pos == 1 ? "sotto " + str.tostring(trailL, format.mintick) : pos == -1 ? "sopra " + str.tostring(trailS, format.mintick) : "—", cT)
+    f_c(0, 7, "Controlli", cH)
+    f_c(1, 7, "chiusure delle :00 e :30 · 16:00-21:30 ita", cH)
