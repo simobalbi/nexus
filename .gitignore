@@ -27,3 +27,4 @@ _archivio/
 data/portafoglio_operazioni.csv
 data/nexus_flow_diario.json
 data/*.log
+ricerca/
